@@ -1,9 +1,12 @@
+#include "dashboard_html.h"
 #include "wifi_html.h"
 #include <DHT.h>
 #include <DNSServer.h>
+#include <LittleFS.h>
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <time.h>
 
 // ==========================================
 // CONFIGURACIÓN DE PINES
@@ -52,10 +55,26 @@ String test_ssid = "";
 String test_pwd = "";
 unsigned long startTestTime = 0;
 
+// ==========================================
+// ESTRUCTURA DE DATOS HISTÓRICOS (BINARIO)
+// ==========================================
+// Tamaño total: 4 + 4 + 4 + 4 = 16 bytes por registro
+// 1440 registros (24hs) = ~23 KB. Extremadamente eficiente.
+struct SensorRecord {
+  uint32_t timestamp;
+  float temp;
+  float hum_aire;
+  float hum_suelo; // float para alineación
+};
+
+const char *LOG_FILE = "/history.dat";
+const int MAX_RECORDS = 1440; // 24 horas a 1 muestra por minuto
+
 // Handles de Tareas (FreeRTOS)
 TaskHandle_t TaskCommsHandle = NULL;
 TaskHandle_t TaskSensoresHandle = NULL;
 TaskHandle_t TaskControlHandle = NULL;
+TaskHandle_t TaskLoggerHandle = NULL;
 
 // ==========================================
 // DECLARACIONES
@@ -70,6 +89,23 @@ void setupRouting();
 void TaskComunicaciones(void *pvParameters);
 void TaskSensores(void *pvParameters);
 void TaskControl(void *pvParameters);
+void TaskLogger(void *pvParameters);
+
+// ==========================================
+// HELPERS HISTÓRICOS Y NTP
+// ==========================================
+void initLittleFS() {
+  if (!LittleFS.begin(true)) {
+    Serial.println("Error montando LittleFS");
+    return;
+  }
+  Serial.println("LittleFS montado correctamente.");
+}
+
+void syncTime() { // Configurar NTP: UTC-3 (Argentina/Uruguay/etc) o Ajustable
+  configTime(-3 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+  Serial.println("Solicitando hora por NTP...");
+}
 
 // ==========================================
 // SETUP PRINCIPAL
@@ -80,13 +116,23 @@ void setup() {
   Serial.println("\n--- INVERNADERO OS (ESP32-C3) ---");
 
   initHardware();
+  initLittleFS();
   loadWiFiCredentials();
 
   if (currentSSID == "" || !connectToWiFi()) {
     startCaptivePortal();
   } else {
     Serial.println("Conexión inicial exitosa. Iniciando modo normal...");
-    // TODO UI: En el futuro podemos levantar un WebSocket aquí
+    // Al conectar directo sin portal, nos aseguramos de apagar el AP por ahorro
+    // de batería y limpieza
+    WiFi.mode(WIFI_STA);
+
+    // Sincronizar Reloj de Internet (NTP)
+    syncTime();
+
+    // Levantamos el servidor web con las rutas del dashboard
+    setupRouting();
+    server.begin();
   }
 
   // === CREACIÓN DE TAREAS FreeRTOS ===
@@ -99,6 +145,9 @@ void setup() {
 
   // 3. Tarea de Comunicaciones (Prioridad Baja: 1, nunca bloquea a los relés)
   xTaskCreate(TaskComunicaciones, "TaskComms", 4096, NULL, 1, &TaskCommsHandle);
+
+  // 4. Tarea de Logging en Flash (Prioridad Mínima: 0, 1 vez por minuto)
+  xTaskCreate(TaskLogger, "TaskLogger", 4096, NULL, 0, &TaskLoggerHandle);
 }
 
 void loop() {
@@ -190,8 +239,68 @@ void startCaptivePortal() {
 // ENRUTAMIENTO WEB
 // ==========================================
 void setupRouting() {
-  server.on("/", HTTP_GET,
-            []() { server.send(200, "text/html", captive_html); });
+  // --- Rutas del Dashboard Principal ---
+  server.on("/", HTTP_GET, []() {
+    if (isConfigMode) {
+      server.send(200, "text/html", captive_html);
+    } else {
+      server.send(200, "text/html", dashboard_html);
+    }
+  });
+
+  // API JSON para el Dashboard (cada 9 seg)
+  server.on("/api/data", HTTP_GET, []() {
+    String jsonStr = "{\"temp\":" + String(global_temp) +
+                     ",\"hum_aire\":" + String(global_hum_aire) +
+                     ",\"hum_suelo\":" + String(global_hum_suelo) + "}";
+    server.send(200, "application/json", jsonStr);
+  });
+
+  // API BINARIA -> JSON para el Gráfico (Histórico de 24hs)
+  server.on("/api/history", HTTP_GET, []() {
+    if (!LittleFS.exists(LOG_FILE)) {
+      server.send(200, "application/json", "[]");
+      return;
+    }
+
+    File file = LittleFS.open(LOG_FILE, "r");
+    if (!file) {
+      server.send(500, "text/plain", "Error abriendo archivo histórico");
+      return;
+    }
+
+    size_t fileSize = file.size();
+    int numRecords = fileSize / sizeof(SensorRecord);
+
+    // Crear JSON Array largo enviando chunk por chunk para no matar la RAM del
+    // ESP32
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "application/json", "");
+    server.sendContent("[");
+
+    SensorRecord rec;
+    bool first = true;
+    for (int i = 0; i < numRecords; i++) {
+      file.read((uint8_t *)&rec, sizeof(SensorRecord));
+      // Validar data sana
+      if (rec.timestamp > 1600000000) { // Timestamp lógico (año 2020+)
+        if (!first)
+          server.sendContent(",");
+        String entry = "{\"t\":" + String(rec.timestamp) +
+                       ",\"tmp\":" + String(rec.temp, 1) +
+                       ",\"ha\":" + String(rec.hum_aire, 1) +
+                       ",\"hs\":" + String(rec.hum_suelo, 1) + "}";
+        server.sendContent(entry);
+        first = false;
+      }
+    }
+    server.sendContent("]");
+    server.sendContent(
+        ""); // IMPRESCINDIBLE PARA CERRAR LA CONEXIÓN HTTP CHUNKED EN ESP32
+    file.close();
+  });
+
+  // --- Rutas del Portal Cautivo ---
   // Para auto-popup
   server.on("/generate_204", HTTP_GET,
             []() { server.send(200, "text/html", captive_html); });
@@ -403,6 +512,13 @@ void TaskComunicaciones(void *pvParameters) {
           wifi_test_result = 1;
           testing_wifi = false;
           is_attempting_join = false;
+
+          // CRÍTICO: El cliente web está esperando el estado "Connected" de
+          // /status Si apagamos el AP de inmediato, el cliente (teléfono)
+          // perderá la conexión antes de ver el mensaje bonito de éxito. En la
+          // v2 podríamos poner un temporizador, pero por ahora dejaremos que el
+          // AP se mantenga unos segundos.
+
         } else if (millis() - startTestTime > 15000) {
           Serial.println("Prueba de Wi-Fi falló (Timeout / Mál password)");
 
@@ -419,11 +535,108 @@ void TaskComunicaciones(void *pvParameters) {
           is_attempting_join = false;
         }
       }
+
+      // Auto-apagar Portal Cautivo luego de notificar al usuario
+      // Si nos conectamos con éxito, esperamos que hayan pasado 10 segundos
+      // desde el inicio del test para asegurarnos que la UI del celular ya
+      // hizo la petición fetch("/status") y vio el cartel verde de "Conectado"
+      if (wifi_test_result == 1 && (millis() - startTestTime > 12000)) {
+        Serial.println("Apagando Portal Cautivo (AP) permanente para ahorro de "
+                       "energía...");
+        dnsServer.stop();    // Matar servidor DNS
+        WiFi.mode(WIFI_STA); // Esto apaga el AP mágicamente
+        isConfigMode =
+            false; // El dashboard en / empezará a funcionar en la IP LAN
+        wifi_test_result = 0; // reset status
+
+        // Sincronizar NTP en cuanto el portal se apaga y el STA queda vivo
+        syncTime();
+      }
+
     } else {
       // Manejar el servidor cliente normal acá
       server.handleClient();
     }
 
     vTaskDelayUntil(&xLastWakeTime, xFrequency);
+  }
+}
+
+// 4. LOGGING HISTÓRICO (LITTLEFS)
+void TaskLogger(void *pvParameters) {
+  // Esperar 30 segundos iniciales para dar tiempo a conectar a internet y tener
+  // IP (NTP)
+  vTaskDelay(pdMS_TO_TICKS(30000));
+
+  TickType_t xLastWakeTime = xTaskGetTickCount();
+  const TickType_t logFrequency = pdMS_TO_TICKS(60000); // 1 MINUTO EXACTO
+
+  while (true) {
+    // Solo guardar historial si no estamos en portal cautivo y ya hay lecturas
+    if (!isConfigMode && global_temp != 0.0) {
+
+      time_t now;
+      time(&now); // Obtener época UNIX (segundos desde 1970)
+
+      // Si NTP todavía no sincronizó (fecha muy vieja, ej. año 1970),
+      // inventamos una fecha base (Año 2024 + segundos encendido) para que el
+      // gráfico no se rompa
+      if (now < 1600000000) {
+        now = 1704067200 + (millis() / 1000);
+      }
+
+      SensorRecord rec;
+      rec.timestamp = now;
+      rec.temp = global_temp;
+      rec.hum_aire = global_hum_aire;
+      rec.hum_suelo = (float)global_hum_suelo;
+
+      // Abrir archivo en modo append ("a")
+      File file = LittleFS.open(LOG_FILE, "a");
+      if (file) {
+        file.write((uint8_t *)&rec, sizeof(SensorRecord));
+        file.close();
+        Serial.printf("[Logger] Dato guardado. Timestamp UTC: %lu. Archivo "
+                      "tamaño: %u bytes\n",
+                      (unsigned long)now, LittleFS.open(LOG_FILE, "r").size());
+      }
+
+      // Rotación de Archivo (Buffer Circular Pobre)
+      // Se ejecuta una vez al día aprox
+      File fSize = LittleFS.open(LOG_FILE, "r");
+      if (fSize && fSize.size() > (MAX_RECORDS * sizeof(SensorRecord))) {
+        fSize.close();
+        Serial.println(
+            "[Logger] Archivo excedió límite 24hs. Rotando memoria flash...");
+        // Como borrar el inicio de un archivo es difícil, en ESP el truco más
+        // rápido y que produce el menor wear-leveling (desgaste) es leer la
+        // SEGUNDA mitad copiarla a un dummy, borrar original, y renombrar
+        // dummy.
+
+        File origin = LittleFS.open(LOG_FILE, "r");
+        File dummy = LittleFS.open("/dummy.dat", "w");
+
+        // Mantendremos solo las últimas 12 horas (720 records) cuando
+        // superemos las 24.
+        int recordsToKeep = 720;
+        origin.seek((MAX_RECORDS - recordsToKeep) * sizeof(SensorRecord));
+
+        SensorRecord tempRec;
+        for (int i = 0; i < recordsToKeep; i++) {
+          if (origin.read((uint8_t *)&tempRec, sizeof(SensorRecord))) {
+            dummy.write((uint8_t *)&tempRec, sizeof(SensorRecord));
+          }
+        }
+        origin.close();
+        dummy.close();
+
+        LittleFS.remove(LOG_FILE);
+        LittleFS.rename("/dummy.dat", LOG_FILE);
+      } else if (fSize) {
+        fSize.close();
+      }
+    }
+
+    vTaskDelayUntil(&xLastWakeTime, logFrequency);
   }
 }
